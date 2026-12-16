@@ -13,4 +13,9 @@
 #define PI_F                  3.14159265f
 #define MAX_V_MPS             0.60f
 #define MAX_W_DPS             180.0f
+/* Navigation speed setting shared with the ground station, in cm/s. */
+#define CRUISE_MIN_CMPS       6
+#define CRUISE_DEFAULT_CMPS   22
+#define CRUISE_MAX_CMPS       40
+#define CRUISE_STEP_CMPS      2
 #endif

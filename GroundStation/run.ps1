@@ -7,6 +7,6 @@ $compiler = if ($command) { $command.Source } else {
 if (!(Test-Path -LiteralPath $compiler)) { throw 'Install MinGW-w64 g++ (C++17) and add its bin directory to PATH.' }
 $env:Path = (Split-Path $compiler) + ';' + $env:Path
 $exe = Join-Path $PSScriptRoot 'GroundStation.exe'
-& $compiler -std=c++17 -O2 -Wall -Wextra -static -mwindows (Join-Path $PSScriptRoot 'GroundStation.cpp') -o $exe -lgdi32 -luser32
+& $compiler -std=c++17 -O2 -Wall -Wextra -static -mwindows (Join-Path $PSScriptRoot 'GroundStation.cpp') -o $exe -lgdiplus -lgdi32 -luser32
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (!$BuildOnly) { Start-Process -FilePath $exe -Wait }

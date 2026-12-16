@@ -14,9 +14,17 @@ static uint8_t Checksum(const char *s, uint16_t len)
     return cs;
 }
 
+static void send_cruise(void)
+{
+    char frame[32];
+    snprintf(frame, sizeof(frame), "$SPEED_CMPS,%u\r\n", Control_GetCruiseCmps());
+    USART_SendStringC(frame);
+}
+
 void Protocol_SendOdom(void)
 {
     char frame[192];
+    send_cruise();
     USART_SendStringC(odom.gyro_used ? "$YAW,GYRO\r\n" : "$YAW,ENCODER\r\n");
     int n = snprintf(frame, sizeof(frame),
         "$ODOM,x_m=%.3f,y_m=%.3f,yaw_deg=%.1f,speed_mps=%.2f,"
@@ -36,6 +44,15 @@ void Protocol_Parse(const char *line)
     int is_goto = strncmp(line, "GOTO,", 5) == 0;
     if (strcmp(line, "STOP") == 0) {
         Control_SetTarget(0, 0);
+        return;
+    }
+    if (strncmp(line, "SPEED_CMPS,", 11) == 0) {
+        const char *value = line + 11;
+        long speed = strtol(value, &end, 10);
+        if (end != value && *end == '\0' && speed >= CRUISE_MIN_CMPS && speed <= CRUISE_MAX_CMPS) {
+            Control_SetCruiseCmps((unsigned)speed);
+            send_cruise();
+        }
         return;
     }
     if (!is_goto && strncmp(line, "CMD,", 4) != 0) return;

@@ -6,10 +6,12 @@
 
 Odom_t odom;
 static uint8_t gyro_ready;
+static float stationary_time, gyro_offset;
 
 void Odom_Init(void)
 {
     gyro_ready = (MPU6050_Init() == 0);
+    gyro_offset = 0;
     Odom_Reset();
 }
 
@@ -24,8 +26,18 @@ void Odom_Update(float dt)
     float yaw_rate;
     odom.gyro_used = gyro_ready && MPU6050_ReadYawRate(&yaw_rate);
     if (odom.gyro_used) {
-        if (left == 0 && right == 0 && fabsf(yaw_rate) < 0.5f) yaw_rate = 0;
+        yaw_rate -= gyro_offset;
+        /* Learn slow changes in zero rate only while the chassis is still. */
+        if (left == 0 && right == 0 && fabsf(yaw_rate) < 0.5f) {
+            stationary_time += dt;
+            if (stationary_time >= 0.5f) gyro_offset += yaw_rate * dt / (1.5f + dt);
+            yaw_rate = 0;
+        } else {
+            stationary_time = 0;
+        }
         turn = yaw_rate * dt * (PI_F / 180.0f);
+    } else {
+        stationary_time = 0;
     }
     float mid = odom.yaw * PI_F / 180.0f + turn * 0.5f;
 
@@ -48,5 +60,6 @@ void Odom_Reset(void)
 {
     Odom_t origin = {0};
     Encoder_Reset();
+    stationary_time = 0;
     odom = origin;
 }

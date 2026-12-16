@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "../System/chassis.h"
 
 namespace {
 struct Position { double x = 0, y = 0; };
@@ -55,16 +57,21 @@ struct MapView {
         return std::max(1L, std::min(area.right-area.left, area.bottom-area.top)-70) / (2*radius);
     }
     POINT pixel(Position p) const {
-        return {std::lround((area.left+area.right)*0.5 + p.x*scale()),
-                std::lround((area.top+area.bottom)*0.5 - p.y*scale())};
+        return {(area.left+area.right)/2 + std::lround(p.x*scale()),
+                (area.top+area.bottom)/2 - std::lround(p.y*scale())};
     }
     Position world(POINT p) const {
-        return {(p.x-(area.left+area.right)*0.5)/scale(), ((area.top+area.bottom)*0.5-p.y)/scale()};
+        return {(p.x-(area.left+area.right)/2)/scale(), ((area.top+area.bottom)/2-p.y)/scale()};
     }
 };
 
-enum { Ports=101, Refresh, Connect, Stop, Home };
-HWND window, ports, connectButton, stopButton, homeButton, values, status;
+enum { Ports=101, Refresh, Connect, Stop, Home, Slower, Faster };
+HWND window, ports, refreshButton, connectButton, stopButton, homeButton;
+HWND slowerButton, fasterButton;
+int cruiseCmps = 0, requestedCmps = 0;
+ULONGLONG lastCruiseReport = 0, requestTime = 0;
+std::wstring notice = L"请选择电脑端 CH340 串口并连接";
+bool ready = false;
 HFONT font;
 HANDLE serial = INVALID_HANDLE_VALUE;
 std::string pending;
@@ -79,30 +86,61 @@ double radius = 2;
 
 bool connected() { return serial != INVALID_HANDLE_VALUE; }
 bool fresh() { return connected() && havePose && GetTickCount64()-lastPose < 2000; }
-MapView mapView() {
-    RECT r;
+constexpr int margin = 18, panelWidth = 304, topBar = 72, footer = 48;
+RECT client() {
+    RECT r{};
     GetClientRect(window, &r);
-    r.top = 86;
-    r.bottom = std::max(r.top, r.bottom-32);
-    return {r, radius};
+    return r;
+}
+MapView mapView() {
+    RECT r = client();
+    return {{margin, topBar + margin + 52, r.right - panelWidth - 2*margin, r.bottom - footer}, radius};
 }
 void repaintMap() {
-    const RECT area = mapView().area;
-    InvalidateRect(window, &area, FALSE);
+    InvalidateRect(window, nullptr, FALSE);
+}
+int selectedSpeed() { return requestedCmps ? requestedCmps : cruiseCmps; }
+void updateSpeedButtons() {
+    bool enabled = ready && cruiseCmps != 0;
+    EnableWindow(slowerButton, enabled && selectedSpeed() > CRUISE_MIN_CMPS);
+    EnableWindow(fasterButton, enabled && selectedSpeed() < CRUISE_MAX_CMPS);
 }
 void updateStatus() {
-    bool ready = fresh();
-    EnableWindow(homeButton, ready);
-    std::wstring message = ready ? L"单击地图前往目标点    " + yawSource + command : L"等待有效回传，请检查蓝牙连接";
-    SetWindowTextW(status, message.c_str());
+    bool next = fresh();
+    ULONGLONG now = GetTickCount64();
+    bool expired = cruiseCmps && (!connected() || now-lastCruiseReport >= 2000);
+    bool timedOut = requestedCmps && now-requestTime >= 1000;
+    if (next != ready || expired || timedOut) {
+        ready = next;
+        if (expired) cruiseCmps = 0;
+        if (expired || timedOut) requestedCmps = 0;
+        if (timedOut && ready) command = L"调速未确认，请检查回传";
+        EnableWindow(homeButton, ready);
+        updateSpeedButtons();
+        repaintMap();
+    }
 }
 void handleLine(const std::string& line) {
+    if (line.rfind("$SPEED_CMPS,",0)==0) {
+        const char* value = line.c_str()+12;
+        char* end;
+        long speed = std::strtol(value,&end,10);
+        if (end!=line.data()+line.size() || speed<CRUISE_MIN_CMPS || speed>CRUISE_MAX_CMPS) return;
+        lastCruiseReport = GetTickCount64();
+        cruiseCmps = static_cast<int>(speed);
+        if (requestedCmps == cruiseCmps) requestedCmps = 0;
+        updateSpeedButtons();
+        repaintMap();
+        return;
+    }
     if (line == "$YAW,GYRO" || line == "$YAW,ENCODER") {
-        yawSource = line == "$YAW,GYRO" ? L"航向来源：陀螺仪    " : L"航向来源：轮编码器    ";
+        yawSource = line == "$YAW,GYRO" ? L"陀螺仪" : L"轮编码器";
+        repaintMap();
         return;
     }
     if (line == "$ACK,GOTO") {
         if (haveTarget) command = L"车端已接收目标";
+        repaintMap();
         return;
     }
     if (!parsePose(line, car)) return;
@@ -112,10 +150,6 @@ void handleLine(const std::string& line) {
     if (trail.empty() || trail.back().x != p.x || trail.back().y != p.y) trail.push_back(p);
     if (trail.size() > 8000) trail.erase(trail.begin(), trail.begin()+1000);
     while (std::max(std::abs(p.x), std::abs(p.y)) > radius) radius *= 2;
-    wchar_t buf[256];
-    swprintf(buf, 256, L"估计位置 X %.3f m    Y %.3f m    航向 %.1f°    车速 %.2f m/s    左轮 %.2f m/s    右轮 %.2f m/s",
-             p.x, p.y, car.yaw, car.speed, car.left, car.right);
-    SetWindowTextW(values, buf);
     repaintMap();
 }
 void receive(const char* data, DWORD size) {
@@ -149,7 +183,10 @@ void disconnect(std::wstring reason, bool stopFirst) {
     EnableWindow(stopButton, FALSE);
     EnableWindow(homeButton, FALSE);
     SetWindowTextW(connectButton, L"连接");
-    SetWindowTextW(status, reason.c_str());
+    notice = reason;
+    EnableWindow(refreshButton, TRUE);
+    updateStatus();
+    repaintMap();
 }
 void refreshPorts() {
     if (connected()) return;
@@ -173,7 +210,9 @@ void refreshPorts() {
 void openPort() {
     wchar_t name[64]{};
     if (!GetWindowTextW(ports,name,64)) {
-        SetWindowTextW(status,L"请选择串口"); return;
+        notice = L"未选择串口，请接入设备后刷新串口";
+        repaintMap();
+        return;
     }
     std::wstring device = std::wstring(L"\\\\.\\") + name;
     serial = CreateFileW(device.c_str(), GENERIC_READ|GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -198,7 +237,7 @@ void openPort() {
             havePose = haveTarget = discard = false;
             pending.clear(); trail.clear(); command.clear(); yawSource.clear(); radius = 2;
             SetWindowTextW(connectButton,L"断开");
-            SetWindowTextW(values,L"等待里程计数据");
+            EnableWindow(refreshButton,FALSE);
             EnableWindow(ports,FALSE); EnableWindow(stopButton,TRUE);
             updateStatus(); repaintMap(); return;
         }
@@ -221,6 +260,15 @@ bool sendCommand(const std::string& text) {
     disconnect(L"指令发送失败，连接已关闭",false);
     return false;
 }
+void adjustSpeed(int delta) {
+    if (!fresh() || !cruiseCmps || GetTickCount64()-lastCruiseReport >= 2000) return;
+    int speed = std::clamp(selectedSpeed()+delta, CRUISE_MIN_CMPS, CRUISE_MAX_CMPS);
+    if (speed==selectedSpeed() || !sendCommand("SPEED_CMPS,"+std::to_string(speed))) return;
+    requestedCmps = speed;
+    requestTime = GetTickCount64();
+    updateSpeedButtons();
+    repaintMap();
+}
 void sendTarget(Position p) {
     if (!fresh() || std::abs(p.x)>10000 || std::abs(p.y)>10000) return;
     char text[80];
@@ -231,71 +279,257 @@ void sendTarget(Position p) {
     }
 }
 
-void segment(HDC dc,int x,int y,int u,int v) {
-    MoveToEx(dc,x,y,nullptr); LineTo(dc,u,v);
+using namespace Gdiplus;
+const Color ink(22,39,63), muted(89,110,135), blue(35,99,229), white(255,255,255);
+const Color canvas(240,244,249), border(219,227,237), mint(66,232,200), amber(255,191,80);
+const Color mapBg(15,30,49), mapText(164,188,211);
+
+void box(Graphics& g, int x, int y, int w, int h, Color color, int radiusPx=0) {
+    SolidBrush brush(color);
+    if (!radiusPx) {
+        g.FillRectangle(&brush,x,y,w,h);
+        return;
+    }
+    int d = 2*radiusPx;
+    GraphicsPath path;
+    path.AddArc(x,y,d,d,180,90);
+    path.AddArc(x+w-d,y,d,d,270,90);
+    path.AddArc(x+w-d,y+h-d,d,d,0,90);
+    path.AddArc(x,y+h-d,d,d,90,90);
+    path.CloseFigure();
+    g.FillPath(&brush,&path);
 }
-void label(HDC dc,int x,int y,const wchar_t* s) { TextOutW(dc,x,y,s,static_cast<int>(wcslen(s))); }
-void drawMap(HDC dc,const MapView& m) {
-    const RECT r=m.area; const POINT o=m.pixel({});
-    SelectObject(dc,GetStockObject(DC_BRUSH));
-    SelectObject(dc,GetStockObject(DC_PEN));
-    SetDCBrushColor(dc,RGB(18,34,42));
-    FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
-    SetDCPenColor(dc,RGB(45,65,72));
+void line(Graphics& g, int x, int y, int x2, int y2, Color color, float width=1) {
+    Pen pen(color,width);
+    g.DrawLine(&pen,x,y,x2,y2);
+}
+void dot(Graphics& g, int x, int y, int r, Color color) {
+    SolidBrush brush(color);
+    g.FillEllipse(&brush,x-r,y-r,r*2,r*2);
+}
+void text(Graphics& g, int x, int y, int width, const std::wstring& value,
+          int size, Color color, bool bold=false, StringAlignment align=StringAlignmentNear,
+          const wchar_t* family=L"Microsoft YaHei UI") {
+    Font face(family,static_cast<REAL>(size),bold ? FontStyleBold : FontStyleRegular,UnitPixel);
+    SolidBrush brush(color);
+    StringFormat format;
+    format.SetAlignment(align);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    format.SetTrimming(StringTrimmingEllipsisCharacter);
+    RectF bounds(static_cast<REAL>(x),static_cast<REAL>(y-size),static_cast<REAL>(width),2.0f*size);
+    g.DrawString(value.c_str(),-1,&face,bounds,&format,&brush);
+}
+std::wstring reading(double value, int precision, const wchar_t* unit=L"") {
+    if (!havePose) return L"—";
+    wchar_t out[64];
+    swprintf(out,64,L"%.*f%ls",precision,value,unit);
+    return out;
+}
+void arrow(Graphics& g, int x, int y, double degrees, float scale, Color color) {
+    GraphicsState state = g.Save();
+    g.TranslateTransform(static_cast<REAL>(x),static_cast<REAL>(y));
+    g.RotateTransform(static_cast<REAL>(-degrees));
+    g.ScaleTransform(scale,scale);
+    Point points[]={{15,0},{-10,-10},{-5,0},{-10,10}};
+    SolidBrush brush(color);
+    g.FillPolygon(&brush,points,4);
+    g.Restore(state);
+}
+void drawMap(Graphics& g, const MapView& m) {
+    RECT r=m.area;
+    int x=r.left, y=r.top, w=r.right-x, h=r.bottom-y;
+    box(g,x,y-52,w,h+52,mapBg,14);
+    text(g,x+18,y-26,120,L"导航地图",17,white,true);
+    line(g,r.right-164,y-26,r.right-145,y-26,mint,3);
+    text(g,r.right-139,y-26,50,L"轨迹",13,mapText);
+    dot(g,r.right-71,y-26,4,amber);
+    text(g,r.right-60,y-26,50,L"目标",13,mapText);
+    line(g,x,y-1,r.right,y-1,Color(43,61,82));
+    GraphicsState state=g.Save();
+    GraphicsPath clip;
+    clip.AddRectangle(Rect(x,y,w,h-14));
+    clip.AddRectangle(Rect(x+14,y+h-14,w-28,14));
+    clip.AddPie(x,y+h-28,28,28,90,90);
+    clip.AddPie(x+w-28,y+h-28,28,28,0,90);
+    clip.SetFillMode(FillModeWinding);
+    g.SetClip(&clip);
+    POINT o=m.pixel({});
     double gap=m.scale()*m.radius/4;
-    for (double x=fmod(o.x,gap); x<r.right; x+=gap) segment(dc,lround(x),r.top,lround(x),r.bottom);
-    for (double y=r.top+fmod(o.y-r.top,gap); y<r.bottom; y+=gap) segment(dc,0,lround(y),r.right,lround(y));
-    SetDCPenColor(dc,RGB(105,130,140));
-    segment(dc,0,o.y,r.right,o.y); segment(dc,o.x,r.top,o.x,r.bottom);
-    SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(229,239,238));
-    label(dc,r.right-34,o.y+3,L"+X"); label(dc,o.x+5,r.top+4,L"+Y");
-    wchar_t scaleLabel[64]; swprintf(scaleLabel,64,L"每格 %g m",m.radius/4);
-    label(dc,10,r.bottom-24,scaleLabel);
-    SetDCPenColor(dc,RGB(52,211,188));
+    g.SetSmoothingMode(SmoothingModeNone);
+    for (int i=1; i*gap/2 < std::max(w,h)/2.0; ++i) {
+        int d=std::lround(i*gap/2);
+        Color grid = i%2 ? Color(22,40,60) : Color(33,53,74);
+        for (int sign : {-1,1}) {
+            line(g,o.x+sign*d,y,o.x+sign*d,r.bottom,grid);
+            line(g,x,o.y+sign*d,r.right,o.y+sign*d,grid);
+        }
+    }
+    Color axis(65,91,116);
+    line(g,x,o.y,r.right,o.y,axis);
+    line(g,o.x,y,o.x,r.bottom,axis);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    text(g,r.right-39,o.y-16,36,L"+X",13,mapText,true);
+    text(g,o.x+8,y+17,42,L"+Y",13,mapText,true);
+    wchar_t scaleLabel[48];
+    swprintf(scaleLabel,48,L"每大格 %g m",m.radius/4);
+    text(g,x+14,r.bottom-21,150,scaleLabel,13,mapText);
+    Pen origin(mapText,1.5f);
+    g.DrawEllipse(&origin,o.x-6,o.y-6,12,12);
+    dot(g,o.x,o.y,2,mapText);
+    text(g,o.x+9,o.y+18,62,L"原点",12,mapText);
     if (trail.size()>1) {
-        std::vector<POINT> path; path.reserve(trail.size());
-        for (auto p:trail) path.push_back(m.pixel(p));
-        Polyline(dc,path.data(),static_cast<int>(path.size()));
+        std::vector<Point> path;
+        path.reserve(trail.size());
+        for (auto pos:trail) {
+            POINT p=m.pixel(pos);
+            path.emplace_back(p.x,p.y);
+        }
+        Pen track(mint,2.5f);
+        track.SetLineJoin(LineJoinRound);
+        g.DrawLines(&track,path.data(),static_cast<INT>(path.size()));
     }
     if (haveTarget) {
         POINT t=m.pixel(target);
-        SetDCPenColor(dc,RGB(255,202,58));
-        SelectObject(dc,GetStockObject(NULL_BRUSH));
-        Ellipse(dc,t.x-7,t.y-7,t.x+8,t.y+8);
-        segment(dc,t.x-10,t.y,t.x+10,t.y); segment(dc,t.x,t.y-10,t.x,t.y+10);
+        Pen ring(amber,2);
+        dot(g,t.x,t.y,15,Color(45,255,191,80));
+        g.DrawEllipse(&ring,t.x-9,t.y-9,18,18);
+        dot(g,t.x,t.y,4,amber);
     }
-    if (!havePose) return;
-    label(dc,10,r.top+6,L"车速 (m/s)");
-    SetDCPenColor(dc,RGB(160,178,180)); segment(dc,12,r.top+35,132,r.top+35);
-    int tip=72+lround(std::clamp(car.speed,-0.6,0.6)*100);
-    RECT bar{std::min(72,tip),r.top+32,std::max(72,tip),r.top+39};
-    SelectObject(dc,GetStockObject(DC_BRUSH)); SetDCBrushColor(dc,RGB(110,243,205));
-    FillRect(dc,&bar,(HBRUSH)GetStockObject(DC_BRUSH));
-    segment(dc,72,r.top+29,72,r.top+42);
-    label(dc,10,r.top+42,L"-0.6             +0.6");
-    POINT p=m.pixel(car.position);
-    double a=car.yaw*3.141592653589793/180;
-    POINT arrow[]={{13,0},{-8,-7},{-4,0},{-8,7}};
-    for (auto& pt:arrow) {
-        auto x=pt.x, y=pt.y;
-        pt={p.x+lround(x*cos(a)+y*sin(a)),p.y+lround(-x*sin(a)+y*cos(a))};
+    if (havePose) {
+        POINT p=m.pixel(car.position);
+        dot(g,p.x,p.y,21,Color(48,66,232,200));
+        arrow(g,p.x,p.y,car.yaw,1.25f,mapBg);
+        arrow(g,p.x,p.y,car.yaw,1,ready?mint:mapText);
     }
-    SetDCPenColor(dc,RGB(110,243,205)); Polygon(dc,arrow,4);
+    g.Restore(state);
+}
+int speedRow(int height) {
+    return (height-126)*40/100 + 34;
+}
+void drawPanel(Graphics& g, int x, int y, int height) {
+    int center=x+panelWidth/2;
+    box(g,x,y,panelWidth,height,white,14);
+    text(g,x+20,y+27,140,L"车辆状态",17,ink,true);
+    text(g,x+144,y+27,140,!havePose ? L"等待数据" : ready ? L"实时数据" : L"上次回传",
+         13,ready ? Color(13,130,105) : muted,false,StringAlignmentFar);
+    int room=height-126;
+    int cy=y+room*40/100;
+    int radiusPx=std::min(105,cy-y-56);
+    Pen rail(Color(229,236,245),10);
+    Pen speed(blue,10);
+    for (Pen* pen : {&rail,&speed}) {
+        pen->SetStartCap(LineCapRound);
+        pen->SetEndCap(LineCapRound);
+    }
+    Rect arc(center-radiusPx,cy-radiusPx,2*radiusPx,2*radiusPx);
+    g.DrawArc(&rail,arc,180.0f,180.0f);
+    if (havePose && car.speed!=0)
+        g.DrawArc(&speed,arc,270.0f,static_cast<float>(150*std::clamp(car.speed,-0.6,0.6)));
+    line(g,center,cy-radiusPx-8,center,cy-radiusPx+8,blue,2);
+    text(g,center-90,cy-38,180,reading(car.speed,2),38,ink,true,StringAlignmentCenter,L"Segoe UI");
+    text(g,center-75,cy-5,150,L"车速  m/s",13,muted,false,StringAlignmentCenter);
+    text(g,center-radiusPx-25,cy+18,50,L"−0.6",12,muted,false,StringAlignmentCenter);
+    text(g,center+radiusPx-25,cy+18,50,L"+0.6",12,muted,false,StringAlignmentCenter);
+    int row=y+speedRow(height);
+    text(g,center-80,row+8,160,requestedCmps ? L"设定中" : L"巡航速度",12,muted,false,StringAlignmentCenter);
+    std::wstring setting = selectedSpeed() ? reading(selectedSpeed()/100.0,2,L" m/s") : L"—";
+    text(g,center-80,row+28,160,setting,17,blue,true,StringAlignmentCenter);
+    int wheels=row+49;
+    for (int i=0;i<2;++i) {
+        int left=x+18+i*139;
+        box(g,left,wheels,129,60,Color(243,247,252),9);
+        text(g,left+12,wheels+16,106,i ? L"右轮  m/s" : L"左轮  m/s",12,muted);
+        text(g,left+11,wheels+40,107,reading(i ? car.right : car.left,2),21,ink,true,
+             StringAlignmentNear,L"Segoe UI");
+    }
+    int heading=y+room*75/100+50;
+    dot(g,x+40,heading,21,Color(231,240,255));
+    if (havePose) arrow(g,x+40,heading,car.yaw,0.88f,blue);
+    else dot(g,x+40,heading,4,blue);
+    text(g,x+70,heading-11,104,L"航向",13,muted);
+    text(g,x+69,heading+11,125,reading(car.yaw,1,L"°"),20,ink,true);
+    text(g,x+184,heading,100,yawSource,13,muted,false,StringAlignmentFar);
+    int position=y+room*91/100+50;
+    line(g,x+20,(heading+position)/2,x+panelWidth-20,(heading+position)/2,border);
+    text(g,x+19,position-11,250,L"估计位置  /  m",13,muted);
+    text(g,x+19,position+13,135,L"X   "+reading(car.position.x,3),17,ink,true);
+    text(g,center+5,position+13,135,L"Y   "+reading(car.position.y,3),17,ink,true);
+}
+void drawDashboard(Graphics& g) {
+    RECT r=client();
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.Clear(canvas);
+    box(g,0,0,r.right,topBar,white);
+    line(g,0,topBar-1,r.right,topBar-1,border);
+    box(g,20,16,40,40,blue,11);
+    arrow(g,40,36,45,0.96f,white);
+    text(g,70,36,152,L"小车地面站",21,ink,true);
+    Color signal = ready ? Color(14,145,112) : connected() ? Color(182,112,12) : muted;
+    dot(g,214,36,4,signal);
+    text(g,224,36,104,ready ? L"已连接" : connected() ? L"等待回传" : L"未连接",14,signal);
+    text(g,r.right-368,36,50,L"串口",14,muted);
+    drawMap(g,mapView());
+    drawPanel(g,r.right-margin-panelWidth,topBar+margin,r.bottom-footer-topBar-margin);
+    std::wstring message = notice;
+    if (connected()) {
+        message = ready ? L"单击地图前往目标点，滚轮缩放" : L"等待有效回传，请检查蓝牙连接";
+        if (ready && !command.empty()) message += L"   ·   " + command;
+    }
+    text(g,margin,r.bottom-24,r.right-2*margin, message,14,muted);
 }
 void paint() {
-    PAINTSTRUCT ps; HDC front=BeginPaint(window,&ps);
-    MapView m=mapView();
-    int w=m.area.right, h=m.area.bottom-m.area.top;
-    if (w>0 && h>0) {
+    PAINTSTRUCT ps;
+    HDC front=BeginPaint(window,&ps);
+    RECT r=client();
+    if (r.right>0 && r.bottom>0) {
         HDC back=CreateCompatibleDC(front);
-        HBITMAP bitmap=CreateCompatibleBitmap(front,w,h);
+        HBITMAP bitmap=CreateCompatibleBitmap(front,r.right,r.bottom);
         auto previous=SelectObject(back,bitmap);
-        SetViewportOrgEx(back,0,-m.area.top,nullptr);
-        drawMap(back,m);
-        BitBlt(front,0,m.area.top,w,h,back,0,m.area.top,SRCCOPY);
-        SelectObject(back,previous); DeleteObject(bitmap); DeleteDC(back);
+        {
+            Graphics g(back);
+            drawDashboard(g);
+        }
+        BitBlt(front,0,0,r.right,r.bottom,back,0,0,SRCCOPY);
+        SelectObject(back,previous);
+        DeleteObject(bitmap);
+        DeleteDC(back);
     }
     EndPaint(window,&ps);
+}
+void drawButton(const DRAWITEMSTRUCT& item) {
+    Graphics g(item.hDC);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    int width=item.rcItem.right, height=item.rcItem.bottom;
+    bool disabled=(item.itemState & ODS_DISABLED)!=0;
+    bool pressed=(item.itemState & ODS_SELECTED)!=0;
+    Color fill(232,240,253), label=blue;
+    if (item.CtlID==Stop) {
+        fill=Color(218,53,67);
+        label=white;
+    } else if (item.CtlID==Connect && !connected()) {
+        fill=blue;
+        label=white;
+    }
+    if (disabled) {
+        fill=Color(239,243,248);
+        label=Color(132,148,167);
+    }
+    g.Clear(white);
+    box(g,0,0,width-1,height-1,fill,8);
+    if (pressed) box(g,0,0,width-1,height-1,Color(35,0,0,0),8);
+    wchar_t caption[32]{};
+    GetWindowTextW(item.hwndItem,caption,32);
+    int offset=item.CtlID==Stop ? 9 : 0;
+    if (offset) box(g,width/2-29,height/2-5,10,10,label,2);
+    text(g,offset,height/2,width-offset,caption,15,label,true,StringAlignmentCenter);
+    if (item.itemState & ODS_FOCUS) {
+        Pen focus(label,1);
+        focus.SetDashStyle(DashStyleDot);
+        g.DrawRectangle(&focus,4,4,width-10,height-10);
+    }
 }
 HWND control(const wchar_t* type,const wchar_t* text,int id,int x,int y,int w,int h,DWORD style=0) {
     HWND child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|style,x,y,w,h,window,
@@ -303,27 +537,72 @@ HWND control(const wchar_t* type,const wchar_t* text,int id,int x,int y,int w,in
     SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
     return child;
 }
+void layoutControls() {
+    RECT r=client();
+    int w=r.right, h=r.bottom;
+    MoveWindow(ports,w-322,19,114,250,TRUE);
+    MoveWindow(refreshButton,w-198,18,90,36,TRUE);
+    MoveWindow(connectButton,w-98,18,80,36,TRUE);
+    int row=topBar+margin+speedRow(h-footer-topBar-margin);
+    MoveWindow(slowerButton,w-margin-panelWidth+18,row,54,38,TRUE);
+    MoveWindow(fasterButton,w-margin-72,row,54,38,TRUE);
+    MoveWindow(homeButton,w-margin-panelWidth+18,h-footer-62,129,44,TRUE);
+    MoveWindow(stopButton,w-margin-147,h-footer-62,129,44,TRUE);
+    repaintMap();
+}
 LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_CREATE:
         window=hwnd;
         font=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
-        ports=control(L"COMBOBOX",L"",Ports,10,9,100,250,CBS_DROPDOWNLIST|WS_VSCROLL|CBS_SORT);
-        control(L"BUTTON",L"刷新串口",Refresh,118,8,92,30);
-        connectButton=control(L"BUTTON",L"连接",Connect,218,8,72,30);
-        stopButton=control(L"BUTTON",L"停车",Stop,298,8,72,30);
-        homeButton=control(L"BUTTON",L"回原点",Home,378,8,80,30);
-        values=control(L"STATIC",L"等待里程计数据",0,10,52,800,30);
-        status=control(L"STATIC",L"请选择电脑端 CH340 的串口",0,10,540,800,26);
-        EnableWindow(stopButton,FALSE); EnableWindow(homeButton,FALSE); refreshPorts(); return 0;
+        ports=control(L"COMBOBOX",L"",Ports,0,0,114,250,CBS_DROPDOWNLIST|WS_VSCROLL|CBS_SORT);
+        SendMessageW(ports,CB_SETITEMHEIGHT,static_cast<WPARAM>(-1),29);
+        refreshButton=control(L"BUTTON",L"刷新串口",Refresh,0,0,90,36,BS_OWNERDRAW);
+        connectButton=control(L"BUTTON",L"连接",Connect,0,0,80,36,BS_OWNERDRAW);
+        stopButton=control(L"BUTTON",L"停车",Stop,0,0,129,44,BS_OWNERDRAW);
+        homeButton=control(L"BUTTON",L"回原点",Home,0,0,129,44,BS_OWNERDRAW);
+        slowerButton=control(L"BUTTON",L"−",Slower,0,0,54,38,BS_OWNERDRAW);
+        fasterButton=control(L"BUTTON",L"+",Faster,0,0,54,38,BS_OWNERDRAW);
+        updateSpeedButtons();
+        EnableWindow(stopButton,FALSE);
+        EnableWindow(homeButton,FALSE);
+        refreshPorts();
+        layoutControls();
+        return 0;
     case WM_SIZE:
-        MoveWindow(values,10,52,LOWORD(lp)-20,30,TRUE);
-        MoveWindow(status,10,HIWORD(lp)-27,LOWORD(lp)-20,25,TRUE);
-        repaintMap(); return 0;
+        if (wp!=SIZE_MINIMIZED) layoutControls();
+        return 0;
+    case WM_DRAWITEM:
+        drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+        return TRUE;
+    case WM_ERASEBKGND: return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lp)==HTCLIENT && reinterpret_cast<HWND>(wp)==window && fresh()) {
+            POINT cursor;
+            GetCursorPos(&cursor);
+            ScreenToClient(window,&cursor);
+            RECT area=mapView().area;
+            if (PtInRect(&area,cursor)) {
+                SetCursor(LoadCursorW(nullptr,IDC_CROSS));
+                return TRUE;
+            }
+        }
+        break;
     case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={680,450}; return 0;
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={800,650}; return 0;
     case WM_PAINT: paint(); return 0;
     case WM_TIMER: pollPort(); return 0;
+    case WM_MOUSEWHEEL: {
+        POINT at{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        ScreenToClient(window,&at);
+        RECT map=mapView().area;
+        if (!PtInRect(&map,at)) break;
+        double minimum=havePose ? std::max(std::abs(car.position.x),std::abs(car.position.y)) : 0;
+        if (GET_WHEEL_DELTA_WPARAM(wp)<0 && radius<8192) radius*=2;
+        else if (GET_WHEEL_DELTA_WPARAM(wp)>0 && radius>2 && radius/2>=minimum) radius/=2;
+        repaintMap();
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         POINT at{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}; MapView m=mapView();
         if (PtInRect(&m.area,at)) sendTarget(m.world(at));
@@ -335,6 +614,8 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         case Connect: if(connected()) disconnect(L"已断开",true); else openPort(); break;
         case Stop: if(sendCommand("STOP")) { haveTarget=false; command=L"已发送停车"; repaintMap(); updateStatus(); } break;
         case Home: sendTarget({0,0}); break;
+        case Slower: adjustSpeed(-CRUISE_STEP_CMPS); break;
+        case Faster: adjustSpeed(CRUISE_STEP_CMPS); break;
         }
         return 0;
     case WM_CLOSE: disconnect(L"",true); DestroyWindow(hwnd); return 0;
@@ -350,11 +631,15 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     wc.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);
     if (!RegisterClassW(&wc)) return 1;
+    Gdiplus::GdiplusStartupInput startup;
+    ULONG_PTR token;
+    if (Gdiplus::GdiplusStartup(&token,&startup,nullptr)!=Gdiplus::Ok) return 1;
     HWND hwnd=CreateWindowW(wc.lpszClassName,L"小车地面站",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
-                            CW_USEDEFAULT,CW_USEDEFAULT,900,640,nullptr,nullptr,instance,nullptr);
+                            CW_USEDEFAULT,CW_USEDEFAULT,1080,740,nullptr,nullptr,instance,nullptr);
     if (!hwnd) return 1;
     ShowWindow(hwnd,show); UpdateWindow(hwnd);
     MSG msg{};
     while(GetMessageW(&msg,nullptr,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    Gdiplus::GdiplusShutdown(token);
     return static_cast<int>(msg.wParam);
 }
